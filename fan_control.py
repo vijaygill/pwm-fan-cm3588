@@ -33,10 +33,11 @@ logger = logging.getLogger(__name__)
 # Configuration variables
 SLEEP_TIME = 5 if DEBUG else 15
 
-MIN_STATE = 1  # if you set it to 0, the fan will switch off when temperature falls below LOWER_TEMP_THRESHOLD
+MIN_STATE = 0  # if you set it to 0, the fan will switch off when temperature falls below LOWER_TEMP_THRESHOLD
+
 LOWER_TEMP_THRESHOLD = 45.0
 UPPER_TEMP_THRESHOLD = 65.0
-MIN_DELTA = 0.01  # Minimum temperature change to trigger speed change
+MIN_DELTA = 0.5  # Minimum temperature change to trigger spin-down
 
 NVME_DEVICES = "/dev/nvme?"
 NVME_COMMAND = "nvme"
@@ -47,13 +48,36 @@ THERMAL_ZONE_NAME = "thermal_zone"
 DEVICE_NAME_COOLING = "cooling_device"
 FILE_NAME_CUR_STATE = "cur_state"
 
+# Global variable to track the temperature at the time of the last state change
+last_action_temp = None
 
 def format_temp(value):
+    """
+    Formats a temperature value to a string with two decimal places and a Celsius symbol.
+
+    Args:
+        value (float): The temperature value to format.
+
+    Returns:
+        str: The formatted temperature string.
+
+    Raises:
+        None
+    """
     res = f"{value:.2f}°C"
     return res
 
 
 def get_fan_device():
+    """
+    Finds the PWM fan device in the thermal directory.
+
+    Returns:
+        str: The path to the fan device if found, None otherwise.
+
+    Raises:
+        Exception: If an error occurs while reading the type file.
+    """
     for device in os.listdir(THERMAL_DIR):
         if device.startswith(DEVICE_NAME_COOLING):
             dev_path = os.path.join(THERMAL_DIR, device)
@@ -68,6 +92,18 @@ def get_fan_device():
 
 
 def get_fan_speed(device):
+    """
+    Reads the current speed (state) of the fan.
+
+    Args:
+        device (str): The path to the fan device.
+
+    Returns:
+        int: The current fan speed state, or 0 if an error occurs.
+
+    Raises:
+        Exception: If an error occurs while reading the state file.
+    """
     try:
         cur_state_file = os.path.join(device, FILE_NAME_CUR_STATE)
         with open(cur_state_file, "r") as f:
@@ -79,6 +115,19 @@ def get_fan_speed(device):
 
 
 def set_fan_speed(device, speed):
+    """
+    Sets the fan speed to the specified state.
+
+    Args:
+        device (str): The path to the fan device.
+        speed (int): The desired fan speed state.
+
+    Returns:
+        bool: True if successful, False otherwise.
+
+    Raises:
+        Exception: If an error occurs while writing to the state file.
+    """
     try:
         logger.warning(f"setting fan speed to {speed}")
         cur_state_file = os.path.join(device, FILE_NAME_CUR_STATE)
@@ -96,26 +145,29 @@ def get_temperature_slots():
 
     Returns:
         list of tuples: Each tuple contains (fan_state, temperature_threshold)
+
+    Raises:
+        Exception: If an error occurs while getting the max_state.
     """
     res = None
     max_state = 0
     fan_device = get_fan_device()
     try:
-        int(open(f"{fan_device}/max_state", "r").read().strip())
         with open(f"{fan_device}/max_state", "r") as f:
             max_state = int(f.read().strip())
     except Exception as e:
         logger.error(f"Error while getting temperature slots: {e}")
         max_state = 0
-        pass
 
     if max_state <= 0:
         logger.error(f"max_state could not be determined for {fan_device}")
     else:
         temperature_range = UPPER_TEMP_THRESHOLD - LOWER_TEMP_THRESHOLD
-        slots = max_state
-        step = temperature_range / (slots - 1)
-        res = [(x + MIN_STATE, x * step + LOWER_TEMP_THRESHOLD) for x in range(slots)]
+        
+        slots = max_state 
+        step = temperature_range / (slots - 1) if slots > 1 else 0
+        
+        res = [(x + 1, x * step + LOWER_TEMP_THRESHOLD) for x in range(slots)]
     return res
 
 
@@ -128,17 +180,22 @@ def adjust_speed_based_on_temperature(current_temp):
 
     Returns:
         None
+
+    Raises:
+        None
     """
+    global last_action_temp
+    
     temperature_slots = get_temperature_slots()
-    desired_slot = [
-        (state, temp) for state, temp in temperature_slots if current_temp >= temp
-    ]
-    if desired_slot:
-        desired_slot = desired_slot[-1]
-    elif current_temp <= LOWER_TEMP_THRESHOLD:
-        desired_slot = temperature_slots[0]
+    
+    # Determine desired slot based on thresholds
+    if current_temp < LOWER_TEMP_THRESHOLD:
+        desired_slot = (MIN_STATE, LOWER_TEMP_THRESHOLD)
     else:
-        desired_slot = temperature_slots[-1]
+        desired_slot = [
+            (state, temp) for state, temp in temperature_slots if current_temp >= temp
+        ]
+        desired_slot = desired_slot[-1] if desired_slot else temperature_slots[0]
 
     logger.debug(
         f"desired_slot (current_temp: {format_temp(current_temp)}): {desired_slot} (out of {temperature_slots})"
@@ -149,24 +206,44 @@ def adjust_speed_based_on_temperature(current_temp):
     # Update fan speed only if needed
     fan_device = get_fan_device()
     if get_fan_speed(fan_device) != desired_state:
+        # Hysteresis check to prevent bouncing back and forth
+        if last_action_temp is not None:
+            temp_diff = abs(current_temp - last_action_temp)
+            current_state = get_fan_speed(fan_device)
+            if temp_diff < MIN_DELTA and desired_state < current_state:
+                # Silently return without logging to keep the console clean
+                return
+
         logger.info(
             f"fan speed needs to be changed to: {desired_state} (current_temp: {format_temp(current_temp)} | slot: {desired_slot})"
         )
-        set_fan_speed(fan_device, desired_state)
+        if set_fan_speed(fan_device, desired_state):
+            last_action_temp = current_temp
 
 
 def check_command_exists(command):
-    # Use shutil.which to find the command in the PATH
+    """
+    Checks if a given command exists in the system PATH.
+
+    Args:
+        command (str): The command to check.
+
+    Returns:
+        bool: True if the command exists, False otherwise.
+
+    Raises:
+        None
+    """
     res = shutil.which(command) is not None
     return res
 
 
 def get_current_nvme_temperatures():
     """
-    Reads the NVME temperatures from using nvme command.
+    Reads the NVME temperatures using the nvme command.
 
     Returns:
-        The list of nvme devices and their temperatures.
+        list of tuples: The list of nvme devices and their max temperatures.
 
     Raises:
         Exception: If an error occurs while reading temperature data.
@@ -175,43 +252,50 @@ def get_current_nvme_temperatures():
     try:
         if not check_command_exists(NVME_COMMAND):
             return temps
+            
+        custom_env = os.environ.copy()
+        custom_env["LC_ALL"] = "C"
+        custom_env["LANG"] = "C"
+
         nvme_devices = glob.glob(NVME_DEVICES)
         for device in nvme_devices:
             try:
-                logger.debug(f"Getting temperature for nvme: {device}")
-                # Run the nvme smart-log command and capture the output
+                logger.debug(f"Getting temperatures for nvme: {device}")
                 result = subprocess.run(
                     [NVME_COMMAND, "smart-log", device],
                     capture_output=True,
                     text=True,
                     check=True,
+                    env=custom_env 
                 )
 
-                # Extract the line containing the temperature information
+                device_temps = []
                 for line in result.stdout.splitlines():
-                    if line.lower().startswith("temperature"):
-                        # Split the line to extract the temperature value
+                    if line.lower().startswith("temperature") and ":" in line:
                         parts = line.split(":")
                         if len(parts) > 1:
                             temp_str = parts[1].strip().split()[0]
-                            temp_str = "".join([x for x in temp_str if x.isnumeric()])
+                            temp_str = "".join([x for x in temp_str if x.isnumeric() or x == '.'])
                             try:
-                                # Convert the temperature string to a float
-                                temperature_celsius = float(temp_str)
-                                device_name = os.path.basename(device)
-                                temps.append((device_name, temperature_celsius))
+                                if temp_str:
+                                    device_temps.append(float(temp_str))
                             except ValueError:
-                                logger.error(
-                                    f"Error converting temperature to float: {temp_str}"
-                                )
-                        else:
-                            logger.error("Unexpected output format")
+                                logger.error(f"Error converting temperature to float: {temp_str}")
+                                
+                if device_temps:
+                    max_temp_for_drive = max(device_temps)
+                    device_name = os.path.basename(device)
+                    temps.append((device_name, max_temp_for_drive))
+                else:
+                    logger.error(f"Could not find any valid temperature sensors for {device}")
+
             except subprocess.CalledProcessError as e:
                 logger.error(f"Command failed with error: {e.stderr}")
             except Exception as e:
                 logger.error(f"Command failed with error: {e}")
     except Exception as e:
         logger.error(f"Error while getting nvme temperatures: {e}")
+        
     return temps
 
 
@@ -220,7 +304,7 @@ def get_current_cpu_temperatures():
     Reads the CPU temperatures from system files.
 
     Returns:
-        The list of cpu devices and their temperatures.
+        list of tuples: The list of cpu devices and their temperatures.
 
     Raises:
         Exception: If an error occurs while reading temperature data.
@@ -240,12 +324,24 @@ def get_current_cpu_temperatures():
 
 
 def get_current_temp():
+    """
+    Calculates the maximum temperature across all CPU and NVMe devices.
+
+    Returns:
+        float: The maximum temperature found.
+
+    Raises:
+        None
+    """
     temps = get_current_cpu_temperatures() + get_current_nvme_temperatures()
     temps.sort(key=lambda x: x[0])
     logger.debug("Current temperatures of all devices:")
     for device, temp in temps:
         logger.debug(f"    {device:<20}: {format_temp(temp)}")
 
+    if not temps:
+        return LOWER_TEMP_THRESHOLD 
+        
     max_temp = max([x[1] for x in temps])
     max_devices = [x[0] for x in temps if x[1] >= max_temp]
     max_devices = ", ".join(max_devices)
@@ -255,13 +351,29 @@ def get_current_temp():
 
 
 def adjust_fan():
+    """
+    Coordinates reading the current temperature and adjusting the fan speed.
+
+    Returns:
+        None
+
+    Raises:
+        None
+    """
     current_temp = get_current_temp()
     adjust_speed_based_on_temperature(current_temp)
 
 
 def main():
-    """Main function to control fan speed."""
+    """
+    Main function to control fan speed.
 
+    Returns:
+        None
+
+    Raises:
+        None
+    """
     logger.info("PWM Fan control service")
 
     fan_device = get_fan_device()
@@ -292,6 +404,15 @@ def main():
 
 
 def test():
+    """
+    Test function to simulate temperature changes.
+
+    Returns:
+        None
+
+    Raises:
+        None
+    """
     for x in range(30):
         current_temp = LOWER_TEMP_THRESHOLD - 5 + (x * 1.0)
         adjust_speed_based_on_temperature(current_temp)
@@ -304,3 +425,4 @@ if __name__ == "__main__":
         main()
     except Exception as e:
         logger.error(f"An error occurred: {str(e)}", exc_info=True)
+
